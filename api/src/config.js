@@ -145,6 +145,12 @@ const options = {
         parser: parse_int,
         validators: [x => x > 0 || `${x} must be positive`],
     },
+    max_running_boxes: {
+        desc: 'Max number of sandboxes running at once across all jobs',
+        default: 64,
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
     run_copy_timeout: {
         desc: 'Max time in milliseconds to copy the compiled submission into the box of one run',
         default: 10000, // 10 seconds

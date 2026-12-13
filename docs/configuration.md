@@ -201,6 +201,15 @@ default: 5000000
 
 Maximum combined size in bytes of an execute request's `stdins`. Larger requests are rejected with a 400.
 
+## Max running boxes
+
+```yaml
+key: PISTON_MAX_RUNNING_BOXES
+default: 64
+```
+
+Maximum number of sandboxes running a compile or a run at once, across all jobs. A job with `stdins` runs several at a time, so `PISTON_MAX_CONCURRENT_JOBS` alone no longer bounds them.
+
 ## Run copy timeout
 
 ```yaml

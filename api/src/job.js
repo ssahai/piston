@@ -27,6 +27,24 @@ const box_ids = create_box_ids({
 });
 setInterval(box_ids.retry_quarantined, 30000).unref();
 
+// Caps the sandboxes running at once across all jobs, since one job with stdins can run several.
+let free_running_boxes = config.max_running_boxes;
+const running_box_waiters = [];
+const with_running_box = async fn => {
+    if (free_running_boxes > 0) {
+        free_running_boxes--;
+    } else {
+        await new Promise(resolve => running_box_waiters.push(resolve));
+    }
+    try {
+        return await fn();
+    } finally {
+        const next = running_box_waiters.shift();
+        if (next) next();
+        else free_running_boxes++;
+    }
+};
+
 const unstarted_run = (status, message) => ({
     signal: null,
     stdout: '',
@@ -108,98 +126,120 @@ class Job {
 
     // Each run gets a fresh box with a copy of the compiled submission, so no run sees another's writes.
     // Returns null when the box or the copy fails.
-    async #run_in_fresh_box(source_box, args, stdin, wall_time) {
-        let run_box;
-        try {
-            run_box = await this.#create_isolate_box();
-            await util.promisify(cp.execFile)(
-                'cp',
-                [
-                    '-a',
-                    path.join(source_box.dir, 'submission'),
-                    path.join(run_box.dir, 'submission'),
-                ],
-                { timeout: config.run_copy_timeout }
-            );
-        } catch (e) {
-            this.logger.error(`Failed to prepare a run: ${e?.message ?? e}`);
-            if (run_box) await this.#cleanup_box(run_box);
-            return null;
-        }
-        try {
-            const { output, ...run } = await this.safe_call(
-                run_box,
-                'run',
-                args,
-                wall_time,
-                this.cpu_times.run,
-                this.memory_limits.run,
-                null,
-                stdin
-            );
-            return run;
-        } finally {
-            await this.#cleanup_box(run_box);
-        }
+    async #run_in_fresh_box(source_box, args, stdin, deadline, output_limit) {
+        return with_running_box(async () => {
+            let run_box;
+            try {
+                run_box = await this.#create_isolate_box();
+                await util.promisify(cp.execFile)(
+                    'cp',
+                    [
+                        '-a',
+                        path.join(source_box.dir, 'submission'),
+                        path.join(run_box.dir, 'submission'),
+                    ],
+                    { timeout: config.run_copy_timeout }
+                );
+            } catch (e) {
+                this.logger.error(
+                    `Failed to prepare a run: ${e?.message ?? e}`
+                );
+                if (run_box) await this.#cleanup_box(run_box);
+                return null;
+            }
+            try {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) {
+                    return unstarted_run(
+                        'TO',
+                        'Wall time budget for the job exceeded'
+                    );
+                }
+                const { output, ...run } = await this.#call_in_box(
+                    run_box,
+                    'run',
+                    args,
+                    Math.min(this.timeouts.run, remaining),
+                    this.cpu_times.run,
+                    this.memory_limits.run,
+                    null,
+                    stdin,
+                    output_limit
+                );
+                return run;
+            } finally {
+                await this.#cleanup_box(run_box);
+            }
+        });
     }
 
-    // Runs up to max_parallel_runs at a time; a run that would start after the wall budget is spent is skipped.
+    // Runs up to max_parallel_runs at a time. A run that would start after the wall budget is spent is skipped,
+    // and each run may print only its share of the output budget left, so the runs together never exceed it.
     async #run_stdins(source_box, args) {
         const runs = new Array(this.stdins.length);
+        const workers = Math.min(config.max_parallel_runs, runs.length);
         const deadline = Date.now() + config.runs_wall_budget;
-        let output_size = 0;
+        let reserved_output = 0;
+        let reserving = 0;
         let prepare_failed = false;
         let next = 0;
         let error = null;
         const run_next = async () => {
             while (error === null && next < this.stdins.length) {
                 const i = next++;
-                const remaining = deadline - Date.now();
                 if (prepare_failed) {
                     runs[i] = unstarted_run('XX', 'Failed to prepare the run');
                     continue;
                 }
-                if (remaining <= 0) {
+                if (deadline - Date.now() <= 0) {
                     runs[i] = unstarted_run(
                         'TO',
                         'Wall time budget for the job exceeded'
                     );
                     continue;
                 }
-                if (output_size >= config.runs_output_max_size) {
+                const output_limit = Math.min(
+                    2 * this.runtime.output_max_size,
+                    Math.floor(
+                        (config.runs_output_max_size - reserved_output) /
+                            (workers - reserving)
+                    )
+                );
+                if (output_limit <= 0) {
                     runs[i] = unstarted_run(
                         'OL',
                         'Output limit across runs exceeded'
                     );
                     continue;
                 }
+                reserved_output += output_limit;
+                reserving++;
                 try {
                     runs[i] = await this.#run_in_fresh_box(
                         source_box,
                         args,
                         this.stdins[i],
-                        Math.min(this.timeouts.run, remaining)
+                        deadline,
+                        output_limit
                     );
                 } catch (e) {
                     error = error ?? e;
                     return;
+                } finally {
+                    reserving--;
                 }
+                const used = runs[i]
+                    ? Buffer.byteLength(runs[i].stdout) +
+                      Buffer.byteLength(runs[i].stderr)
+                    : 0;
+                reserved_output -= output_limit - used;
                 if (runs[i] === null) {
                     prepare_failed = true;
                     runs[i] = unstarted_run('XX', 'Failed to prepare the run');
-                    continue;
                 }
-                output_size +=
-                    Buffer.byteLength(runs[i].stdout) +
-                    Buffer.byteLength(runs[i].stderr);
             }
         };
-        await Promise.all(
-            Array.from(
-                { length: Math.min(config.max_parallel_runs, runs.length) },
-                run_next
-            )
-        );
+        await Promise.all(Array.from({ length: workers }, run_next));
         if (error !== null) throw error;
         return runs;
     }
@@ -243,7 +283,11 @@ class Job {
         return box;
     }
 
-    async safe_call(
+    async safe_call(...args) {
+        return with_running_box(() => this.#call_in_box(...args));
+    }
+
+    async #call_in_box(
         box,
         file,
         args,
@@ -251,8 +295,10 @@ class Job {
         cpu_time,
         memory_limit,
         event_bus = null,
-        stdin = this.stdin
+        stdin = this.stdin,
+        output_limit = Infinity
     ) {
+        let output_bytes = 0;
         let stdout = '';
         let stderr = '';
         let output = '';
@@ -315,6 +361,19 @@ class Job {
             });
         }
 
+        const abort_for_job_output = () => {
+            message = 'Output limit across runs exceeded';
+            status = 'OL';
+            try {
+                process.kill(proc.pid, 'SIGABRT');
+            } catch (e) {
+                this.logger.debug(
+                    `Got error while SIGABRTing process ${proc}:`,
+                    e
+                );
+            }
+        };
+
         proc.stderr.on('data', async data => {
             if (event_bus !== null) {
                 event_bus.emit('stderr', data);
@@ -334,7 +393,10 @@ class Job {
                         e
                     );
                 }
+            } else if (output_bytes + data.length > output_limit) {
+                abort_for_job_output();
             } else {
+                output_bytes += data.length;
                 stderr += data;
                 output += data;
             }
@@ -359,7 +421,10 @@ class Job {
                         e
                     );
                 }
+            } else if (output_bytes + data.length > output_limit) {
+                abort_for_job_output();
             } else {
+                output_bytes += data.length;
                 stdout += data;
                 output += data;
             }

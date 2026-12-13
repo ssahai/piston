@@ -13,6 +13,7 @@ process.env.PISTON_DATA_DIRECTORY = require('os').tmpdir();
 process.env.PISTON_MAX_PARALLEL_RUNS = '2';
 process.env.PISTON_RUNS_WALL_BUDGET = '1000';
 process.env.PISTON_RUNS_OUTPUT_MAX_SIZE = '1000';
+process.env.PISTON_MAX_RUNNING_BOXES = '3';
 process.env.PISTON_LOG_LEVEL = 'ERROR';
 require('nocamel');
 require('logplease').setLogLevel('NONE');
@@ -313,13 +314,47 @@ const tests = {
         assert_all_released();
     },
 
-    async 'the output budget counts bytes across stdout and stderr'() {
-        fake.run = () => ({ delay: 5, stdout: 'é'.repeat(300) });
+    async 'the runs never print more bytes than the output budget, even in parallel'() {
+        fake.run = () => ({ delay: 5, stdout: 'é'.repeat(150) });
         const { result } = await run_job(['a', 'b', 'c', 'd', 'e', 'f']);
-        assert.deepStrictEqual(
-            result.runs.map(r => r.status),
-            [null, null, null, 'OL', 'OL', 'OL']
+        const bytes = result.runs.reduce(
+            (n, r) =>
+                n + Buffer.byteLength(r.stdout) + Buffer.byteLength(r.stderr),
+            0
         );
+        assert(bytes <= 1000, `printed ${bytes} bytes`);
+        assert(
+            result.runs.filter(r => r.stdout.length === 150).length >= 2,
+            result.runs
+        );
+        assert(
+            result.runs.slice(-2).every(r => r.status === 'OL'),
+            result.runs
+        );
+        assert_all_released();
+    },
+
+    async 'running boxes across jobs never exceed PISTON_MAX_RUNNING_BOXES'() {
+        fake.run = stdin => ({ delay: 30, stdout: stdin });
+        const flows = [
+            ...[1, 2, 3, 4].map(n => ['a', 'b', 'c', 'd'].map(x => x + n)),
+            undefined,
+            undefined,
+        ].map(async stdins => {
+            const job = job_with(stdins);
+            try {
+                return await job.execute(await job.prime());
+            } finally {
+                await job.cleanup();
+            }
+        });
+        const results = await Promise.all(flows);
+        assert.strictEqual(fake.max_active, 3);
+        assert.deepStrictEqual(
+            results[0].runs.map(r => r.stdout.trim()),
+            ['a1', 'b1', 'c1', 'd1']
+        );
+        assert(results[4].run, 'a single-stdin job still runs');
         assert_all_released();
     },
 
