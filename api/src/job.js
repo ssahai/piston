@@ -2,6 +2,7 @@ const logplease = require('logplease');
 const { v4: uuidv4 } = require('uuid');
 const cp = require('child_process');
 const util = require('util');
+const { StringDecoder } = require('string_decoder');
 const path = require('path');
 const config = require('./config');
 const fs = require('fs/promises');
@@ -241,7 +242,8 @@ class Job {
                     ? Buffer.byteLength(runs[i].stdout) +
                       Buffer.byteLength(runs[i].stderr)
                     : 0;
-                reserved_output -= output_limit - used;
+                reserved_output -= output_limit - Math.min(used, output_limit);
+                this.output_reserved = reserved_output;
                 if (runs[i] === null) {
                     prepare_failed = true;
                     runs[i] = unstarted_run('XX', 'Failed to prepare the run');
@@ -370,17 +372,33 @@ class Job {
             });
         }
 
-        const abort_for_job_output = () => {
-            message = 'Output limit across runs exceeded';
-            status = 'OL';
-            try {
-                process.kill(proc.pid, 'SIGABRT');
-            } catch (e) {
-                this.logger.debug(
-                    `Got error while SIGABRTing process ${proc}:`,
-                    e
-                );
+        // With a job output limit, bytes are counted after decoding, the same unit the job settles in.
+        const decoders = {
+            stdout: new StringDecoder('utf8'),
+            stderr: new StringDecoder('utf8'),
+        };
+        let job_output_exceeded = false;
+        const take_for_job = (stream, piece) => {
+            if (job_output_exceeded) return;
+            const bytes = Buffer.byteLength(piece);
+            if (output_bytes + bytes > output_limit) {
+                job_output_exceeded = true;
+                message = 'Output limit across runs exceeded';
+                status = 'OL';
+                try {
+                    process.kill(proc.pid, 'SIGABRT');
+                } catch (e) {
+                    this.logger.debug(
+                        `Got error while SIGABRTing process ${proc}:`,
+                        e
+                    );
+                }
+                return;
             }
+            output_bytes += bytes;
+            if (stream === 'stdout') stdout += piece;
+            else stderr += piece;
+            output += piece;
         };
 
         proc.stderr.on('data', async data => {
@@ -402,10 +420,9 @@ class Job {
                         e
                     );
                 }
-            } else if (output_bytes + data.length > output_limit) {
-                abort_for_job_output();
+            } else if (output_limit !== Infinity) {
+                take_for_job('stderr', decoders.stderr.write(data));
             } else {
-                output_bytes += data.length;
                 stderr += data;
                 output += data;
             }
@@ -430,10 +447,9 @@ class Job {
                         e
                     );
                 }
-            } else if (output_bytes + data.length > output_limit) {
-                abort_for_job_output();
+            } else if (output_limit !== Infinity) {
+                take_for_job('stdout', decoders.stdout.write(data));
             } else {
-                output_bytes += data.length;
                 stdout += data;
                 output += data;
             }
@@ -452,6 +468,11 @@ class Job {
                 });
             });
         });
+
+        if (output_limit !== Infinity) {
+            take_for_job('stdout', decoders.stdout.end());
+            take_for_job('stderr', decoders.stderr.end());
+        }
 
         try {
             const metadata_str = (

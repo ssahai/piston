@@ -119,12 +119,15 @@ cp.spawn = (bin, args) => {
             delay = 5,
             stdout = stdin,
             no_meta,
+            chunks,
         } = file === 'run' ? fake.run(stdin) : { stdout: '' };
         const timed_out = delay > wall;
         setTimeout(
             () => {
                 fake.active--;
-                if (!timed_out && stdout)
+                if (!timed_out && chunks)
+                    chunks.forEach(c => proc.stdout.emit('data', c));
+                else if (!timed_out && stdout)
                     proc.stdout.emit('data', Buffer.from(stdout));
                 if (!no_meta)
                     fss.writeFileSync(
@@ -194,7 +197,7 @@ const run_job = async (stdins, { expect_error = false } = {}) => {
     const cleanups_before_job_cleanup = fake.cleanups.length;
     await job.cleanup();
     assert.strictEqual(!!error, expect_error, `job error: ${error}`);
-    return { result, error, cleanups_before_job_cleanup };
+    return { result, error, cleanups_before_job_cleanup, job };
 };
 
 const assert_all_released = () => {
@@ -331,6 +334,44 @@ const tests = {
             result.runs.slice(-2).every(r => r.status === 'OL'),
             result.runs
         );
+        assert_all_released();
+    },
+
+    async 'invalid or split UTF-8 output stays within the per-run and job limits'() {
+        fake.run = () => ({
+            delay: 5,
+            chunks: [
+                Buffer.alloc(200, 0xff),
+                Buffer.from([0xc3]),
+                Buffer.from([0xa9]),
+            ],
+        });
+        const { result, job } = await run_job(['a', 'b', 'c', 'd']);
+        const bytes = result.runs.map(
+            r => Buffer.byteLength(r.stdout) + Buffer.byteLength(r.stderr)
+        );
+        assert(
+            bytes.every(n => n <= 500),
+            `per-run bytes ${bytes}`
+        );
+        const total = bytes.reduce((a, b) => a + b, 0);
+        assert(total <= 1000, `job printed ${total} bytes`);
+        assert.strictEqual(
+            job.output_reserved,
+            total,
+            'only printed bytes stay reserved'
+        );
+        assert_all_released();
+    },
+
+    async 'a single-stdin run decodes each chunk on its own, as before'() {
+        fake.run = () => ({
+            delay: 5,
+            chunks: [Buffer.from([0xc3]), Buffer.from([0xa9])],
+        });
+        const { result } = await run_job(undefined);
+        assert.strictEqual(result.run.stdout, '\ufffd\ufffd');
+        assert.strictEqual(result.run.output, '\ufffd\ufffd');
         assert_all_released();
     },
 
