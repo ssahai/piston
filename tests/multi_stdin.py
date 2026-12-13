@@ -6,13 +6,24 @@ Description
     Each run starts from the post-compile files, so a file one run writes must not
     be visible to the next run. Run limits apply to each run on its own.
 
-    Run against a live Piston that has python and gcc installed:
+    A request may carry at most PISTON_MAX_STDINS stdins of at most
+    PISTON_STDINS_MAX_SIZE bytes combined. Once the runs of one job have printed
+    PISTON_RUNS_OUTPUT_MAX_SIZE bytes, the remaining runs are skipped with status OL.
+
+    Run against a live Piston that has python and gcc installed and the default limits:
         PISTON_URL=http://127.0.0.1:2000 python3 multi_stdin.py
     It prints one line per check and exits non-zero if any check fails.
+
+    BOX_WRAP=1 adds a slow check: one long run keeps its isolate box while 1100
+    other requests cycle through more than 999 box ids. The long run sleeps
+    BOX_WRAP_SLEEP seconds (default 150), so Piston needs PISTON_RUN_TIMEOUT of at
+    least (BOX_WRAP_SLEEP + 20) * 1000, and the requests must finish within the sleep.
 """
+import concurrent.futures
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -45,6 +56,22 @@ int main(){
     for (auto p : paths) { FILE* f = fopen(p, "w"); if (f) { fputs("x", f); fclose(f); } }
 }'''
 
+MAX_STDINS = int(os.environ.get('MAX_STDINS', 64))
+STDINS_MAX_SIZE = int(os.environ.get('STDINS_MAX_SIZE', 5000000))
+
+LOUD_PY = '''
+import sys
+sys.stdout.write("o" * 190000)
+sys.stderr.write("e" * 190000)
+'''
+
+LONG_PY = '''
+import os, time
+open("mine.txt", "w").write("x")
+time.sleep(50)
+print("intact" if os.path.exists("mine.txt") else "box was reset")
+'''
+
 SPIN_PY = '''
 if input() == "spin":
     while True:
@@ -67,7 +94,8 @@ def execute(lang, content, filename, **body):
         with urllib.request.urlopen(req) as resp:
             return resp.status, json.load(resp)
     except urllib.error.HTTPError as e:
-        return e.code, json.load(e)
+        body = e.read()
+        return e.code, json.loads(body) if body else {}
 
 
 failures = []
@@ -150,5 +178,67 @@ for name, body in [
 ]:
     status, res = execute(PYTHON, ECHO_PY, 'main.py', **body)
     check(f'rejects {name}', status == 400, res)
+
+for name, body in [
+    (f'more than {MAX_STDINS} stdins', {'stdins': ['1'] * (MAX_STDINS + 1)}),
+    (
+        f'stdins over {STDINS_MAX_SIZE} bytes combined',
+        {'stdins': ['x' * (STDINS_MAX_SIZE // 2 + 1)] * 2},
+    ),
+]:
+    status, res = execute(PYTHON, ECHO_PY, 'main.py', **body)
+    check(f'rejects {name}', status == 400, res)
+
+status, res = execute(PYTHON, ECHO_PY, 'main.py', stdins=['1'] * MAX_STDINS)
+check(f'accepts exactly {MAX_STDINS} stdins', status == 200, res)
+
+status, res = execute(PYTHON, LOUD_PY, 'main.py', stdins=[''] * 40)
+statuses = [r['status'] for r in res.get('runs', [])]
+skipped = statuses.count('OL')
+check(
+    'skips the remaining runs once the job output limit is reached',
+    status == 200
+    and len(statuses) == 40
+    and 0 < skipped < 40
+    and statuses[-skipped:] == ['OL'] * skipped
+    and all(len(r['stdout']) == 190000 for r in res['runs'][:-skipped]),
+    statuses or res,
+)
+
+if os.environ.get('BOX_WRAP') == '1':
+    sleep = int(os.environ.get('BOX_WRAP_SLEEP', 150))
+    churn = 1100
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        long_run = pool.submit(
+            execute,
+            PYTHON,
+            LONG_PY.replace('50', str(sleep)),
+            'main.py',
+            stdin='',
+            run_timeout=(sleep + 20) * 1000,
+        )
+        time.sleep(2)
+        start = time.time()
+        echoes = list(
+            pool.map(
+                lambda i: execute(PYTHON, ECHO_PY, 'main.py', stdin=str(i)),
+                range(churn),
+            )
+        )
+        churn_seconds = time.time() - start
+        long_status, long_res = long_run.result()
+    bad = [
+        (i, r)
+        for i, r in enumerate(echoes)
+        if r[0] != 200 or r[1]['run']['stdout'].strip() != str(i)
+    ]
+    print(f'     {churn} requests took {churn_seconds:.0f} s (the long run sleeps {sleep} s)')
+    check(
+        'a long run keeps its box while box ids wrap around',
+        long_status == 200
+        and long_res['run']['stdout'].strip() == 'intact'
+        and not bad,
+        f'long run: {long_res.get("run", long_res)}; {len(bad)} bad echoes, first: {bad[:1]}',
+    )
 
 sys.exit(1 if failures else 0)
