@@ -6,6 +6,7 @@ const path = require('path');
 const config = require('./config');
 const fs = require('fs/promises');
 const globals = require('./globals');
+const { create_box_ids } = require('./box_ids');
 
 const job_states = {
     READY: Symbol('Ready to be primed'),
@@ -15,23 +16,16 @@ const job_states = {
 
 const MAX_BOX_ID = 999;
 const ISOLATE_PATH = '/usr/local/bin/isolate';
-let box_id = 0;
-const box_ids_in_use = new Set();
 
 let remaining_job_spaces = config.max_concurrent_jobs;
 let job_queue = [];
 
-// An id stays reserved until isolate --cleanup has finished, so a live box is never re-initialised.
-const get_next_box_id = () => {
-    for (let tries = 0; tries < MAX_BOX_ID; tries++) {
-        box_id = (box_id + 1) % MAX_BOX_ID;
-        if (!box_ids_in_use.has(box_id)) {
-            box_ids_in_use.add(box_id);
-            return box_id;
-        }
-    }
-    throw new Error('No free isolate box id');
-};
+const box_ids = create_box_ids({
+    max: MAX_BOX_ID,
+    cleanup: id => util.promisify(cp.exec)(`isolate --cleanup --cg -b${id}`),
+    logger: logplease.create('box_ids'),
+});
+setInterval(box_ids.retry_quarantined, 30000).unref();
 
 const skipped_run = {
     signal: null,
@@ -87,7 +81,7 @@ class Job {
     }
 
     async #create_isolate_box() {
-        const box_id = get_next_box_id();
+        const box_id = await box_ids.allocate();
         const metadata_file_path = `/tmp/${box_id}-metadata.txt`;
         return new Promise((res, rej) => {
             cp.exec(
@@ -477,15 +471,6 @@ class Job {
 
     async #cleanup_box(box) {
         this.#dirty_boxes = this.#dirty_boxes.filter(b => b !== box);
-        let cleaned = false;
-        try {
-            await util.promisify(cp.exec)(`isolate --cleanup --cg -b${box.id}`);
-            cleaned = true;
-        } catch (error) {
-            this.logger.error(
-                `Failed to run isolate --cleanup: ${error.message} on box #${box.id}\nstdout: ${error.stdout}\nstderr: ${error.stderr}`
-            );
-        }
         try {
             await fs.rm(box.metadata_file_path);
         } catch (e) {
@@ -493,9 +478,7 @@ class Job {
                 `Failed to remove the metadata directory of box #${box.id}. Error: ${e.message}`
             );
         }
-        if (cleaned) {
-            box_ids_in_use.delete(box.id);
-        }
+        await box_ids.release(box.id);
     }
 }
 
