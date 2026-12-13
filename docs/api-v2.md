@@ -79,7 +79,7 @@ Runs the given code, using the given runtime and arguments, returning the result
 -   `run.output`: stdout and stderr combined in order of data from run stage process
 -   `run.code`: Exit code from run process, or null if signal is not null
 -   `run.signal`: Signal from run process, or null if code is not null
--   `runs` (_only with `stdins`_): One run result per `stdins` entry, in the same order and shape as `run`. Replaces `run`. Empty when the compile stage fails.
+-   `runs` (_only with `stdins`_): One run result per `stdins` entry, in the same order and shape as `run` but without `output`. Replaces `run`. Empty when the compile stage fails.
 -   `compile` (_optional_): Results from the compile stage, only provided if the runtime has a compile stage
 -   `compile.stdout`: stdout from compile stage process
 -   `compile.stderr`: stderr from compile stage process

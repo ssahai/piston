@@ -223,7 +223,7 @@ Wall time in milliseconds that the runs of one job with `stdins` may take togeth
 
 ```yaml
 key: PISTON_RUNS_OUTPUT_MAX_SIZE
-default: 10000000
+default: 2000000
 ```
 
 Maximum combined stdout and stderr in bytes across the runs of one job. Once the runs reach it, Piston skips the remaining runs and returns them with status `OL`.

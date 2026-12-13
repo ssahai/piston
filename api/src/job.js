@@ -121,7 +121,7 @@ class Job {
                     error => (error ? rej(error) : res())
                 )
             );
-            return await this.safe_call(
+            const { output, ...run } = await this.safe_call(
                 run_box,
                 'run',
                 args,
@@ -131,6 +131,7 @@ class Job {
                 null,
                 stdin
             );
+            return run;
         } finally {
             await this.#cleanup_box(run_box);
         }
@@ -172,7 +173,9 @@ class Job {
                     error = error ?? e;
                     return;
                 }
-                output_size += runs[i].stdout.length + runs[i].stderr.length;
+                output_size +=
+                    Buffer.byteLength(runs[i].stdout) +
+                    Buffer.byteLength(runs[i].stderr);
             }
         };
         await Promise.all(

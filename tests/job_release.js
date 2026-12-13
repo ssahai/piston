@@ -318,7 +318,7 @@ const tests = {
         const { result } = await run_job(['a', 'b', 'c', 'd', 'e', 'f']);
         assert.deepStrictEqual(
             result.runs.map(r => r.status),
-            [null, null, 'OL', 'OL', 'OL', 'OL']
+            [null, null, null, 'OL', 'OL', 'OL']
         );
         assert_all_released();
     },

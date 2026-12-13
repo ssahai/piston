@@ -141,7 +141,7 @@ const options = {
     },
     runs_output_max_size: {
         desc: 'Max combined stdout and stderr in bytes across the runs of one job; runs after it is reached are skipped',
-        default: 10000000, // 10MB
+        default: 2000000, // 2MB
         parser: parse_int,
         validators: [x => x > 0 || `${x} must be positive`],
     },
