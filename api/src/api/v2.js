@@ -15,6 +15,7 @@ function get_job(body) {
         version,
         args,
         stdin,
+        stdins,
         files,
         compile_memory_limit,
         run_memory_limit,
@@ -44,6 +45,24 @@ function get_job(body) {
             if (typeof file.content !== 'string') {
                 return reject({
                     message: `files[${i}].content is required as a string`,
+                });
+            }
+        }
+
+        if (stdins !== undefined) {
+            if (
+                !Array.isArray(stdins) ||
+                stdins.length === 0 ||
+                !stdins.every(s => typeof s === 'string')
+            ) {
+                return reject({
+                    message:
+                        'If specified, stdins must be a non-empty array of strings',
+                });
+            }
+            if (stdin !== undefined) {
+                return reject({
+                    message: 'Specify either stdin or stdins, not both',
                 });
             }
         }
@@ -101,6 +120,7 @@ function get_job(body) {
                 runtime: rt,
                 args: args ?? [],
                 stdin: stdin ?? '',
+                stdins,
                 files,
                 timeouts: {
                     run: run_timeout ?? rt.timeouts.run,
@@ -169,6 +189,11 @@ router.ws('/connect', async (ws, req) => {
             switch (msg.type) {
                 case 'init':
                     if (job === null) {
+                        if (msg.stdins !== undefined) {
+                            throw new Error(
+                                'stdins is not supported over /connect'
+                            );
+                        }
                         job = await get_job(msg);
 
                         try {
@@ -246,7 +271,7 @@ router.post('/execute', async (req, res) => {
 
         let result = await job.execute(box);
         // Backward compatibility when the run stage is not started
-        if (result.run === undefined) {
+        if (result.runs === undefined && result.run === undefined) {
             result.run = result.compile;
         }
 

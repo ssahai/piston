@@ -21,6 +21,9 @@ let job_queue = [];
 
 const get_next_box_id = () => ++box_id % MAX_BOX_ID;
 
+const with_trailing_newline = stdin =>
+    stdin.slice(-1) === '\n' ? stdin : stdin + '\n';
+
 class Job {
     #dirty_boxes;
     constructor({
@@ -28,6 +31,7 @@ class Job {
         files,
         args,
         stdin,
+        stdins,
         timeouts,
         cpu_times,
         memory_limits,
@@ -46,11 +50,8 @@ class Job {
         }));
 
         this.args = args;
-        this.stdin = stdin;
-        // Add a trailing newline if it doesn't exist
-        if (this.stdin.slice(-1) !== '\n') {
-            this.stdin += '\n';
-        }
+        this.stdin = with_trailing_newline(stdin);
+        this.stdins = stdins?.map(with_trailing_newline);
 
         this.timeouts = timeouts;
         this.cpu_times = cpu_times;
@@ -85,6 +86,26 @@ class Job {
                 }
             );
         });
+    }
+
+    // Every run but the last gets a copy of the post-compile submission, so no run sees another's writes.
+    async #prepare_run_box(box, is_last) {
+        if (!this.runtime.compiled && is_last) {
+            return box;
+        }
+        const run_box = await this.#create_isolate_box();
+        const from = path.join(box.dir, 'submission');
+        const to = path.join(run_box.dir, 'submission');
+        if (is_last) {
+            await fs.rename(from, to);
+        } else {
+            await new Promise((res, rej) =>
+                cp.execFile('cp', ['-a', from, to], error =>
+                    error ? rej(error) : res()
+                )
+            );
+        }
+        return run_box;
     }
 
     async prime() {
@@ -133,7 +154,8 @@ class Job {
         timeout,
         cpu_time,
         memory_limit,
-        event_bus = null
+        event_bus = null,
+        stdin = this.stdin
     ) {
         let stdout = '';
         let stderr = '';
@@ -184,7 +206,7 @@ class Job {
         );
 
         if (event_bus === null) {
-            proc.stdin.write(this.stdin);
+            proc.stdin.write(stdin);
             proc.stdin.end();
             proc.stdin.destroy();
         } else {
@@ -374,37 +396,39 @@ class Job {
             );
             emit_event_bus_result('compile', compile);
             compile_errored = compile.code !== 0;
-            if (!compile_errored) {
-                const old_box_dir = box.dir;
-                box = await this.#create_isolate_box();
-                await fs.rename(
-                    path.join(old_box_dir, 'submission'),
-                    path.join(box.dir, 'submission')
-                );
-            }
         }
 
-        let run;
+        const runs = [];
         if (!compile_errored) {
             this.logger.debug('Running');
             emit_event_bus_stage('run');
-            run = await this.safe_call(
-                box,
-                'run',
-                [code_files[0].name, ...this.args],
-                this.timeouts.run,
-                this.cpu_times.run,
-                this.memory_limits.run,
-                event_bus
-            );
-            emit_event_bus_result('run', run);
+            const stdins = this.stdins ?? [this.stdin];
+            for (const [i, stdin] of stdins.entries()) {
+                const is_last = i === stdins.length - 1;
+                const run_box = await this.#prepare_run_box(box, is_last);
+                const run = await this.safe_call(
+                    run_box,
+                    'run',
+                    [code_files[0].name, ...this.args],
+                    this.timeouts.run,
+                    this.cpu_times.run,
+                    this.memory_limits.run,
+                    event_bus,
+                    stdin
+                );
+                emit_event_bus_result('run', run);
+                runs.push(run);
+                if (!is_last) {
+                    await this.#cleanup_box(run_box);
+                }
+            }
         }
 
         this.state = job_states.EXECUTED;
 
         return {
             compile,
-            run,
+            ...(this.stdins ? { runs } : { run: runs[0] }),
             language: this.runtime.language,
             version: this.runtime.version.raw,
         };
@@ -417,27 +441,28 @@ class Job {
         if (job_queue.length > 0) {
             job_queue.shift()();
         }
-        await Promise.all(
-            this.#dirty_boxes.map(async box => {
-                cp.exec(
-                    `isolate --cleanup --cg -b${box.id}`,
-                    (error, stdout, stderr) => {
-                        if (error) {
-                            this.logger.error(
-                                `Failed to run isolate --cleanup: ${error.message} on box #${box.id}\nstdout: ${stdout}\nstderr: ${stderr}`
-                            );
-                        }
-                    }
-                );
-                try {
-                    await fs.rm(box.metadata_file_path);
-                } catch (e) {
+        await Promise.all(this.#dirty_boxes.map(box => this.#cleanup_box(box)));
+    }
+
+    async #cleanup_box(box) {
+        this.#dirty_boxes = this.#dirty_boxes.filter(b => b !== box);
+        cp.exec(
+            `isolate --cleanup --cg -b${box.id}`,
+            (error, stdout, stderr) => {
+                if (error) {
                     this.logger.error(
-                        `Failed to remove the metadata directory of box #${box.id}. Error: ${e.message}`
+                        `Failed to run isolate --cleanup: ${error.message} on box #${box.id}\nstdout: ${stdout}\nstderr: ${stderr}`
                     );
                 }
-            })
+            }
         );
+        try {
+            await fs.rm(box.metadata_file_path);
+        } catch (e) {
+            this.logger.error(
+                `Failed to remove the metadata directory of box #${box.id}. Error: ${e.message}`
+            );
+        }
     }
 }
 
