@@ -107,20 +107,26 @@ class Job {
     }
 
     // Each run gets a fresh box with a copy of the compiled submission, so no run sees another's writes.
+    // Returns null when the box or the copy fails.
     async #run_in_fresh_box(source_box, args, stdin, wall_time) {
-        const run_box = await this.#create_isolate_box();
+        let run_box;
         try {
-            await new Promise((res, rej) =>
-                cp.execFile(
-                    'cp',
-                    [
-                        '-a',
-                        path.join(source_box.dir, 'submission'),
-                        path.join(run_box.dir, 'submission'),
-                    ],
-                    error => (error ? rej(error) : res())
-                )
+            run_box = await this.#create_isolate_box();
+            await util.promisify(cp.execFile)(
+                'cp',
+                [
+                    '-a',
+                    path.join(source_box.dir, 'submission'),
+                    path.join(run_box.dir, 'submission'),
+                ],
+                { timeout: config.run_copy_timeout }
             );
+        } catch (e) {
+            this.logger.error(`Failed to prepare a run: ${e?.message ?? e}`);
+            if (run_box) await this.#cleanup_box(run_box);
+            return null;
+        }
+        try {
             const { output, ...run } = await this.safe_call(
                 run_box,
                 'run',
@@ -142,12 +148,17 @@ class Job {
         const runs = new Array(this.stdins.length);
         const deadline = Date.now() + config.runs_wall_budget;
         let output_size = 0;
+        let prepare_failed = false;
         let next = 0;
         let error = null;
         const run_next = async () => {
             while (error === null && next < this.stdins.length) {
                 const i = next++;
                 const remaining = deadline - Date.now();
+                if (prepare_failed) {
+                    runs[i] = unstarted_run('XX', 'Failed to prepare the run');
+                    continue;
+                }
                 if (remaining <= 0) {
                     runs[i] = unstarted_run(
                         'TO',
@@ -172,6 +183,11 @@ class Job {
                 } catch (e) {
                     error = error ?? e;
                     return;
+                }
+                if (runs[i] === null) {
+                    prepare_failed = true;
+                    runs[i] = unstarted_run('XX', 'Failed to prepare the run');
+                    continue;
                 }
                 output_size +=
                     Buffer.byteLength(runs[i].stdout) +

@@ -145,6 +145,12 @@ const options = {
         parser: parse_int,
         validators: [x => x > 0 || `${x} must be positive`],
     },
+    run_copy_timeout: {
+        desc: 'Max time in milliseconds to copy the compiled submission into the box of one run',
+        default: 10000, // 10 seconds
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
     max_parallel_runs: {
         desc: 'Max number of runs of one job with stdins to run at once',
         default: 4,

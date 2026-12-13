@@ -201,6 +201,15 @@ default: 5000000
 
 Maximum combined size in bytes of an execute request's `stdins`. Larger requests are rejected with a 400.
 
+## Run copy timeout
+
+```yaml
+key: PISTON_RUN_COPY_TIMEOUT
+default: 10000
+```
+
+Maximum time in milliseconds to copy the compiled submission into a run's box, for a job with `stdins`. When a run's box or copy fails, that run and every run not yet started come back with status `XX`.
+
 ## Max parallel runs
 
 ```yaml
