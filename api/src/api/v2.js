@@ -7,6 +7,7 @@ const runtime = require('../runtime');
 const { Job } = require('../job');
 const package = require('../package');
 const globals = require('../globals');
+const config = require('../config');
 const logger = require('logplease').create('api/v2');
 
 function get_job(body) {
@@ -63,6 +64,20 @@ function get_job(body) {
             if (stdin !== undefined) {
                 return reject({
                     message: 'Specify either stdin or stdins, not both',
+                });
+            }
+            if (stdins.length > config.max_stdins) {
+                return reject({
+                    message: `stdins cannot have more than ${config.max_stdins} entries`,
+                });
+            }
+            const stdins_size = stdins.reduce(
+                (size, s) => size + Buffer.byteLength(s),
+                0
+            );
+            if (stdins_size > config.stdins_max_size) {
+                return reject({
+                    message: `stdins cannot exceed ${config.stdins_max_size} bytes combined`,
                 });
             }
         }

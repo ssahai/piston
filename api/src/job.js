@@ -1,6 +1,7 @@
 const logplease = require('logplease');
 const { v4: uuidv4 } = require('uuid');
 const cp = require('child_process');
+const util = require('util');
 const path = require('path');
 const config = require('./config');
 const fs = require('fs/promises');
@@ -15,11 +16,35 @@ const job_states = {
 const MAX_BOX_ID = 999;
 const ISOLATE_PATH = '/usr/local/bin/isolate';
 let box_id = 0;
+const box_ids_in_use = new Set();
 
 let remaining_job_spaces = config.max_concurrent_jobs;
 let job_queue = [];
 
-const get_next_box_id = () => ++box_id % MAX_BOX_ID;
+// An id stays reserved until isolate --cleanup has finished, so a live box is never re-initialised.
+const get_next_box_id = () => {
+    for (let tries = 0; tries < MAX_BOX_ID; tries++) {
+        box_id = (box_id + 1) % MAX_BOX_ID;
+        if (!box_ids_in_use.has(box_id)) {
+            box_ids_in_use.add(box_id);
+            return box_id;
+        }
+    }
+    throw new Error('No free isolate box id');
+};
+
+const skipped_run = {
+    signal: null,
+    stdout: '',
+    stderr: '',
+    code: null,
+    output: '',
+    memory: null,
+    message: 'Output limit across runs exceeded',
+    status: 'OL',
+    cpu_time: null,
+    wall_time: null,
+};
 
 const with_trailing_newline = stdin =>
     stdin.slice(-1) === '\n' ? stdin : stdin + '\n';
@@ -403,7 +428,12 @@ class Job {
             this.logger.debug('Running');
             emit_event_bus_stage('run');
             const stdins = this.stdins ?? [this.stdin];
+            let output_size = 0;
             for (const [i, stdin] of stdins.entries()) {
+                if (output_size >= config.runs_output_max_size) {
+                    runs.push({ ...skipped_run });
+                    continue;
+                }
                 const is_last = i === stdins.length - 1;
                 const run_box = await this.#prepare_run_box(box, is_last);
                 const run = await this.safe_call(
@@ -418,6 +448,7 @@ class Job {
                 );
                 emit_event_bus_result('run', run);
                 runs.push(run);
+                output_size += run.stdout.length + run.stderr.length;
                 if (!is_last) {
                     await this.#cleanup_box(run_box);
                 }
@@ -446,22 +477,24 @@ class Job {
 
     async #cleanup_box(box) {
         this.#dirty_boxes = this.#dirty_boxes.filter(b => b !== box);
-        cp.exec(
-            `isolate --cleanup --cg -b${box.id}`,
-            (error, stdout, stderr) => {
-                if (error) {
-                    this.logger.error(
-                        `Failed to run isolate --cleanup: ${error.message} on box #${box.id}\nstdout: ${stdout}\nstderr: ${stderr}`
-                    );
-                }
-            }
-        );
+        let cleaned = false;
+        try {
+            await util.promisify(cp.exec)(`isolate --cleanup --cg -b${box.id}`);
+            cleaned = true;
+        } catch (error) {
+            this.logger.error(
+                `Failed to run isolate --cleanup: ${error.message} on box #${box.id}\nstdout: ${error.stdout}\nstderr: ${error.stderr}`
+            );
+        }
         try {
             await fs.rm(box.metadata_file_path);
         } catch (e) {
             this.logger.error(
                 `Failed to remove the metadata directory of box #${box.id}. Error: ${e.message}`
             );
+        }
+        if (cleaned) {
+            box_ids_in_use.delete(box.id);
         }
     }
 }

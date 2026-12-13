@@ -183,6 +183,33 @@ default: 64
 
 Maximum number of jobs to run concurrently.
 
+## Max stdins
+
+```yaml
+key: PISTON_MAX_STDINS
+default: 64
+```
+
+Maximum number of entries in an execute request's `stdins`. Longer lists are rejected with a 400.
+
+## Stdins max size
+
+```yaml
+key: PISTON_STDINS_MAX_SIZE
+default: 5000000
+```
+
+Maximum combined size in bytes of an execute request's `stdins`. Larger requests are rejected with a 400.
+
+## Runs output max size
+
+```yaml
+key: PISTON_RUNS_OUTPUT_MAX_SIZE
+default: 10000000
+```
+
+Maximum combined stdout and stderr in bytes across the runs of one job. Once the runs reach it, Piston skips the remaining runs and returns them with status `OL`.
+
 ## Limit overrides
 
 ```yaml

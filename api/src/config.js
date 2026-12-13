@@ -127,6 +127,24 @@ const options = {
         parser: parse_int,
         validators: [x => x > 0 || `${x} cannot be negative`],
     },
+    max_stdins: {
+        desc: 'Max number of stdins in one execute request',
+        default: 64,
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    stdins_max_size: {
+        desc: 'Max combined size in bytes of the stdins in one execute request',
+        default: 5000000, // 5MB
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    runs_output_max_size: {
+        desc: 'Max combined stdout and stderr in bytes across the runs of one job; runs after it is reached are skipped',
+        default: 10000000, // 10MB
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
     limit_overrides: {
         desc: 'Per-language exceptions in JSON format for each of:\
         max_process_count, max_open_files, max_file_size, compile_memory_limit,\
