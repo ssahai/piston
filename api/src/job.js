@@ -20,9 +20,18 @@ const ISOLATE_PATH = '/usr/local/bin/isolate';
 let remaining_job_spaces = config.max_concurrent_jobs;
 let job_queue = [];
 
+// The isolate in our image exits 0 for a missing box; upstream isolate reports it as an error.
+const cleanup_box_id = async id => {
+    try {
+        await util.promisify(cp.exec)(`isolate --cleanup --cg -b${id}`);
+    } catch (e) {
+        if (!/not found|not initiali[sz]ed/i.test(`${e.stderr}`)) throw e;
+    }
+};
+
 const box_ids = create_box_ids({
     max: MAX_BOX_ID,
-    cleanup: id => util.promisify(cp.exec)(`isolate --cleanup --cg -b${id}`),
+    cleanup: cleanup_box_id,
     logger: logplease.create('box_ids'),
 });
 setInterval(box_ids.retry_quarantined, 30000).unref();
@@ -626,4 +635,5 @@ class Job {
 module.exports = {
     Job,
     box_ids,
+    clean_all_boxes: () => box_ids.clean_all(),
 };

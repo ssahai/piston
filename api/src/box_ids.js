@@ -87,8 +87,23 @@ function create_box_ids({
         return false;
     };
 
+    // Boxes outlive a crash of this process, so every id is cleaned before the first job.
+    const clean_all = async (parallel = 16) => {
+        let next_id = 0;
+        await Promise.all(
+            Array.from({ length: parallel }, async () => {
+                while (next_id < max) {
+                    const id = next_id++;
+                    in_use.add(id);
+                    await release(id);
+                }
+            })
+        );
+    };
+
     return {
         allocate,
+        clean_all,
         release,
         retry_quarantined,
         in_use_count: () => in_use.size,
