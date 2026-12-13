@@ -14,9 +14,9 @@ Description
         PISTON_URL=http://127.0.0.1:2000 python3 multi_stdin.py
     It prints one line per check and exits non-zero if any check fails.
 
-    BOX_WRAP=1 adds a slow check: one long run keeps its isolate box while 1100
-    other requests cycle through more than 999 box ids. The long run sleeps
-    BOX_WRAP_SLEEP seconds (default 150), so Piston needs PISTON_RUN_TIMEOUT of at
+    BOX_WRAP=1 adds a slow check: one long run keeps its isolate box while 70
+    jobs of 16 stdins cycle through more than 999 box ids. The long run sleeps
+    BOX_WRAP_SLEEP seconds (default 180), so Piston needs PISTON_RUN_TIMEOUT of at
     least (BOX_WRAP_SLEEP + 20) * 1000, and the requests must finish within the sleep.
 """
 import concurrent.futures
@@ -58,6 +58,7 @@ int main(){
 
 MAX_STDINS = int(os.environ.get('MAX_STDINS', 64))
 STDINS_MAX_SIZE = int(os.environ.get('STDINS_MAX_SIZE', 5000000))
+RUNS_OUTPUT_MAX_SIZE = int(os.environ.get('RUNS_OUTPUT_MAX_SIZE', 2000000))
 
 LOUD_PY = '''
 import sys
@@ -193,22 +194,24 @@ status, res = execute(PYTHON, ECHO_PY, 'main.py', stdins=['1'] * MAX_STDINS)
 check(f'accepts exactly {MAX_STDINS} stdins', status == 200, res)
 
 status, res = execute(PYTHON, LOUD_PY, 'main.py', stdins=[''] * 40)
-statuses = [r['status'] for r in res.get('runs', [])]
-skipped = statuses.count('OL')
+runs = res.get('runs', [])
+printed = sum(len(r['stdout'].encode()) + len(r['stderr'].encode()) for r in runs)
 check(
-    'skips the remaining runs once the job output limit is reached',
+    f'the runs print at most {RUNS_OUTPUT_MAX_SIZE} bytes together, and the rest come back OL',
     status == 200
-    and len(statuses) == 40
-    and 0 < skipped < 40
-    and statuses[-skipped:] == ['OL'] * skipped
-    and all(len(r['stdout']) == 190000 for r in res['runs'][:-skipped]),
-    statuses or res,
+    and len(runs) == 40
+    and printed <= RUNS_OUTPUT_MAX_SIZE
+    and any(r['status'] == 'OL' for r in runs)
+    and all(len(r['stdout']) == 190000 for r in runs if r['status'] != 'OL')
+    and all('output' not in r for r in runs),
+    [r['status'] for r in runs] or res,
 )
 
 if os.environ.get('BOX_WRAP') == '1':
-    sleep = int(os.environ.get('BOX_WRAP_SLEEP', 150))
-    churn = 1100
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+    sleep = int(os.environ.get('BOX_WRAP_SLEEP', 180))
+    jobs = 70
+    inputs = [str(i) for i in range(16)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         long_run = pool.submit(
             execute,
             PYTHON,
@@ -221,8 +224,8 @@ if os.environ.get('BOX_WRAP') == '1':
         start = time.time()
         echoes = list(
             pool.map(
-                lambda i: execute(PYTHON, ECHO_PY, 'main.py', stdin=str(i)),
-                range(churn),
+                lambda _: execute(PYTHON, ECHO_PY, 'main.py', stdins=inputs),
+                range(jobs),
             )
         )
         churn_seconds = time.time() - start
@@ -230,15 +233,17 @@ if os.environ.get('BOX_WRAP') == '1':
     bad = [
         (i, r)
         for i, r in enumerate(echoes)
-        if r[0] != 200 or r[1]['run']['stdout'].strip() != str(i)
+        if r[0] != 200 or [run['stdout'].strip() for run in r[1]['runs']] != inputs
     ]
-    print(f'     {churn} requests took {churn_seconds:.0f} s (the long run sleeps {sleep} s)')
+    print(
+        f'     {jobs} jobs of {len(inputs)} stdins ({jobs * (len(inputs) + 1)} boxes) took {churn_seconds:.0f} s (the long run sleeps {sleep} s)'
+    )
     check(
         'a long run keeps its box while box ids wrap around',
         long_status == 200
         and long_res['run']['stdout'].strip() == 'intact'
         and not bad,
-        f'long run: {long_res.get("run", long_res)}; {len(bad)} bad echoes, first: {bad[:1]}',
+        f'long run: {long_res.get("run", long_res)}; {len(bad)} bad jobs, first: {str(bad[:1])[:500]}',
     )
 
 sys.exit(1 if failures else 0)
