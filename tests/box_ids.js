@@ -21,14 +21,16 @@ const logger = {
 const fake = () => {
     const failures = {};
     const calls = [];
+    const state = { gate: null };
     const cleanup = async id => {
         calls.push(id);
+        await state.gate;
         if (failures[id] > 0) {
             failures[id]--;
             throw new Error(`cleanup of ${id} failed`);
         }
     };
-    return { failures, calls, cleanup };
+    return { failures, calls, cleanup, state };
 };
 
 const tests = {
@@ -123,6 +125,36 @@ const tests = {
         await ids.retry_quarantined();
         assert.strictEqual(ids.quarantined_count(), 0);
         assert.strictEqual(ids.in_use_count(), 0);
+    },
+
+    async 'two overlapping retries never clean or release an id that was handed out again'() {
+        const { failures, calls, cleanup, state } = fake();
+        const ids = create_box_ids({
+            max: 2,
+            cleanup,
+            logger,
+            retry_delays: [],
+        });
+        const a = await ids.allocate();
+        await ids.allocate();
+        failures[a] = 1;
+        await ids.release(a);
+        calls.length = 0;
+
+        let open;
+        state.gate = new Promise(resolve => (open = resolve));
+        const first = ids.retry_quarantined();
+        const second = ids.retry_quarantined();
+        open();
+        await Promise.all([first, second]);
+        state.gate = null;
+        assert.deepStrictEqual(calls, [a]);
+
+        assert.strictEqual(await ids.allocate(), a);
+        await ids.retry_quarantined();
+        assert.deepStrictEqual(calls, [a]);
+        assert.strictEqual(ids.in_use_count(), 2);
+        await assert.rejects(ids.allocate(), /No free isolate box id/);
     },
 };
 

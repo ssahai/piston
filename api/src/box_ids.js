@@ -23,19 +23,31 @@ function create_box_ids({
         return null;
     };
 
-    const retry_quarantined = async () => {
+    // One retry at a time, and each id is claimed before its cleanup, so a released id is never cleaned again.
+    let retry_in_flight = null;
+    const retry_each_quarantined = async () => {
         for (const id of [...quarantined]) {
+            if (!quarantined.delete(id)) continue;
             try {
                 await cleanup(id);
-                quarantined.delete(id);
-                in_use.delete(id);
-                logger.info(`Released quarantined box #${id}`);
             } catch (e) {
+                quarantined.add(id);
                 logger.debug(
                     `Box #${id} is still failing cleanup: ${e.message}`
                 );
+                continue;
             }
+            in_use.delete(id);
+            logger.info(`Released quarantined box #${id}`);
         }
+    };
+    const retry_quarantined = () => {
+        if (!retry_in_flight) {
+            retry_in_flight = retry_each_quarantined().finally(() => {
+                retry_in_flight = null;
+            });
+        }
+        return retry_in_flight;
     };
 
     const allocate = async () => {
