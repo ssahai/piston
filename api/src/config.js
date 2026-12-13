@@ -127,6 +127,48 @@ const options = {
         parser: parse_int,
         validators: [x => x > 0 || `${x} cannot be negative`],
     },
+    max_stdins: {
+        desc: 'Max number of stdins in one execute request',
+        default: 64,
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    stdins_max_size: {
+        desc: 'Max combined size in bytes of the stdins in one execute request',
+        default: 5000000, // 5MB
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    runs_output_max_size: {
+        desc: 'Max combined stdout and stderr in bytes across the runs of one job; runs after it is reached are skipped',
+        default: 2000000, // 2MB
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    max_running_boxes: {
+        desc: 'Max number of sandboxes running at once across all jobs',
+        default: 64,
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    run_copy_timeout: {
+        desc: 'Max time in milliseconds to copy the compiled submission into the box of one run',
+        default: 10000, // 10 seconds
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    max_parallel_runs: {
+        desc: 'Max number of runs of one job with stdins to run at once',
+        default: 4,
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    runs_wall_budget: {
+        desc: 'Wall time in milliseconds the runs of one job with stdins may take together; runs that would start later are skipped',
+        default: 30000, // 30 seconds
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
     limit_overrides: {
         desc: 'Per-language exceptions in JSON format for each of:\
         max_process_count, max_open_files, max_file_size, compile_memory_limit,\

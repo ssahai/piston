@@ -60,6 +60,9 @@ expressWs(app);
 
     installed_languages.for_each(pkg => runtime.load_package(pkg));
 
+    logger.info('Cleaning up isolate boxes');
+    await require('./job').clean_all_boxes();
+
     logger.info('Starting API Server');
     logger.debug('Constructing Express App');
     logger.debug('Registering middleware');

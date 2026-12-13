@@ -183,6 +183,69 @@ default: 64
 
 Maximum number of jobs to run concurrently.
 
+## Max stdins
+
+```yaml
+key: PISTON_MAX_STDINS
+default: 64
+```
+
+Maximum number of entries in an execute request's `stdins`. Longer lists are rejected with a 400.
+
+## Stdins max size
+
+```yaml
+key: PISTON_STDINS_MAX_SIZE
+default: 5000000
+```
+
+Maximum combined size in bytes of an execute request's `stdins`. Larger requests are rejected with a 400.
+
+## Max running boxes
+
+```yaml
+key: PISTON_MAX_RUNNING_BOXES
+default: 64
+```
+
+Maximum number of sandboxes running a compile or a run at once, across all jobs. A job with `stdins` runs several at a time, so `PISTON_MAX_CONCURRENT_JOBS` alone no longer bounds them.
+
+## Run copy timeout
+
+```yaml
+key: PISTON_RUN_COPY_TIMEOUT
+default: 10000
+```
+
+Maximum time in milliseconds to copy the compiled submission into a run's box, for a job with `stdins`. When a run's box or copy fails, that run and every run not yet started come back with status `XX`.
+
+## Max parallel runs
+
+```yaml
+key: PISTON_MAX_PARALLEL_RUNS
+default: 4
+```
+
+Maximum number of runs of one job with `stdins` that run at once. Each run still gets its own box, and `runs` keeps the order of `stdins`.
+
+## Runs wall budget
+
+```yaml
+key: PISTON_RUNS_WALL_BUDGET
+default: 30000
+```
+
+Wall time in milliseconds that the runs of one job with `stdins` may take together, counted from the end of the compile. A run that starts late gets only the rest of the budget as its wall limit. Runs that would start after the budget is spent are skipped and returned with status `TO`.
+
+## Runs output max size
+
+```yaml
+key: PISTON_RUNS_OUTPUT_MAX_SIZE
+default: 2000000
+```
+
+Maximum combined stdout and stderr in bytes across the runs of one job. Once the runs reach it, Piston skips the remaining runs and returns them with status `OL`.
+
 ## Limit overrides
 
 ```yaml

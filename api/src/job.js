@@ -1,10 +1,13 @@
 const logplease = require('logplease');
 const { v4: uuidv4 } = require('uuid');
 const cp = require('child_process');
+const util = require('util');
+const { StringDecoder } = require('string_decoder');
 const path = require('path');
 const config = require('./config');
 const fs = require('fs/promises');
 const globals = require('./globals');
+const { create_box_ids } = require('./box_ids');
 
 const job_states = {
     READY: Symbol('Ready to be primed'),
@@ -14,12 +17,58 @@ const job_states = {
 
 const MAX_BOX_ID = 999;
 const ISOLATE_PATH = '/usr/local/bin/isolate';
-let box_id = 0;
 
 let remaining_job_spaces = config.max_concurrent_jobs;
 let job_queue = [];
 
-const get_next_box_id = () => ++box_id % MAX_BOX_ID;
+// The isolate in our image exits 0 for a missing box; upstream isolate reports it as an error.
+const cleanup_box_id = async id => {
+    try {
+        await util.promisify(cp.exec)(`isolate --cleanup --cg -b${id}`);
+    } catch (e) {
+        if (!/not found|not initiali[sz]ed/i.test(`${e.stderr}`)) throw e;
+    }
+};
+
+const box_ids = create_box_ids({
+    max: MAX_BOX_ID,
+    cleanup: cleanup_box_id,
+    logger: logplease.create('box_ids'),
+});
+setInterval(box_ids.retry_quarantined, 30000).unref();
+
+// Caps the sandboxes running at once across all jobs, since one job with stdins can run several.
+let free_running_boxes = config.max_running_boxes;
+const running_box_waiters = [];
+const with_running_box = async fn => {
+    if (free_running_boxes > 0) {
+        free_running_boxes--;
+    } else {
+        await new Promise(resolve => running_box_waiters.push(resolve));
+    }
+    try {
+        return await fn();
+    } finally {
+        const next = running_box_waiters.shift();
+        if (next) next();
+        else free_running_boxes++;
+    }
+};
+
+const unstarted_run = (status, message) => ({
+    signal: null,
+    stdout: '',
+    stderr: '',
+    code: null,
+    memory: null,
+    message,
+    status,
+    cpu_time: null,
+    wall_time: null,
+});
+
+const with_trailing_newline = stdin =>
+    stdin.slice(-1) === '\n' ? stdin : stdin + '\n';
 
 class Job {
     #dirty_boxes;
@@ -28,6 +77,7 @@ class Job {
         files,
         args,
         stdin,
+        stdins,
         timeouts,
         cpu_times,
         memory_limits,
@@ -46,11 +96,8 @@ class Job {
         }));
 
         this.args = args;
-        this.stdin = stdin;
-        // Add a trailing newline if it doesn't exist
-        if (this.stdin.slice(-1) !== '\n') {
-            this.stdin += '\n';
-        }
+        this.stdin = with_trailing_newline(stdin);
+        this.stdins = stdins?.map(with_trailing_newline);
 
         this.timeouts = timeouts;
         this.cpu_times = cpu_times;
@@ -61,7 +108,7 @@ class Job {
     }
 
     async #create_isolate_box() {
-        const box_id = get_next_box_id();
+        const box_id = await box_ids.allocate();
         const metadata_file_path = `/tmp/${box_id}-metadata.txt`;
         return new Promise((res, rej) => {
             cp.exec(
@@ -85,6 +132,127 @@ class Job {
                 }
             );
         });
+    }
+
+    // Each run gets a fresh box with a copy of the compiled submission, so no run sees another's writes.
+    // Returns null when the box or the copy fails.
+    async #run_in_fresh_box(source_box, args, stdin, deadline, output_limit) {
+        return with_running_box(async () => {
+            let run_box;
+            try {
+                run_box = await this.#create_isolate_box();
+                await util.promisify(cp.execFile)(
+                    'cp',
+                    [
+                        '-a',
+                        path.join(source_box.dir, 'submission'),
+                        path.join(run_box.dir, 'submission'),
+                    ],
+                    { timeout: config.run_copy_timeout }
+                );
+            } catch (e) {
+                this.logger.error(
+                    `Failed to prepare a run: ${e?.message ?? e}`
+                );
+                if (run_box) await this.#cleanup_box(run_box);
+                return null;
+            }
+            try {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) {
+                    return unstarted_run(
+                        'TO',
+                        'Wall time budget for the job exceeded'
+                    );
+                }
+                const { output, ...run } = await this.#call_in_box(
+                    run_box,
+                    'run',
+                    args,
+                    Math.min(this.timeouts.run, remaining),
+                    this.cpu_times.run,
+                    this.memory_limits.run,
+                    null,
+                    stdin,
+                    output_limit
+                );
+                return run;
+            } finally {
+                await this.#cleanup_box(run_box);
+            }
+        });
+    }
+
+    // Runs up to max_parallel_runs at a time. A run that would start after the wall budget is spent is skipped,
+    // and each run may print only its share of the output budget left, so the runs together never exceed it.
+    async #run_stdins(source_box, args) {
+        const runs = new Array(this.stdins.length);
+        const workers = Math.min(config.max_parallel_runs, runs.length);
+        const deadline = Date.now() + config.runs_wall_budget;
+        let reserved_output = 0;
+        let reserving = 0;
+        let prepare_failed = false;
+        let next = 0;
+        let error = null;
+        const run_next = async () => {
+            while (error === null && next < this.stdins.length) {
+                const i = next++;
+                if (prepare_failed) {
+                    runs[i] = unstarted_run('XX', 'Failed to prepare the run');
+                    continue;
+                }
+                if (deadline - Date.now() <= 0) {
+                    runs[i] = unstarted_run(
+                        'TO',
+                        'Wall time budget for the job exceeded'
+                    );
+                    continue;
+                }
+                const output_limit = Math.min(
+                    2 * this.runtime.output_max_size,
+                    Math.floor(
+                        (config.runs_output_max_size - reserved_output) /
+                            (workers - reserving)
+                    )
+                );
+                if (output_limit <= 0) {
+                    runs[i] = unstarted_run(
+                        'OL',
+                        'Output limit across runs exceeded'
+                    );
+                    continue;
+                }
+                reserved_output += output_limit;
+                reserving++;
+                try {
+                    runs[i] = await this.#run_in_fresh_box(
+                        source_box,
+                        args,
+                        this.stdins[i],
+                        deadline,
+                        output_limit
+                    );
+                } catch (e) {
+                    error = error ?? e;
+                    return;
+                } finally {
+                    reserving--;
+                }
+                const used = runs[i]
+                    ? Buffer.byteLength(runs[i].stdout) +
+                      Buffer.byteLength(runs[i].stderr)
+                    : 0;
+                reserved_output -= output_limit - Math.min(used, output_limit);
+                this.output_reserved = reserved_output;
+                if (runs[i] === null) {
+                    prepare_failed = true;
+                    runs[i] = unstarted_run('XX', 'Failed to prepare the run');
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: workers }, run_next));
+        if (error !== null) throw error;
+        return runs;
     }
 
     async prime() {
@@ -126,15 +294,22 @@ class Job {
         return box;
     }
 
-    async safe_call(
+    async safe_call(...args) {
+        return with_running_box(() => this.#call_in_box(...args));
+    }
+
+    async #call_in_box(
         box,
         file,
         args,
         timeout,
         cpu_time,
         memory_limit,
-        event_bus = null
+        event_bus = null,
+        stdin = this.stdin,
+        output_limit = Infinity
     ) {
+        let output_bytes = 0;
         let stdout = '';
         let stderr = '';
         let output = '';
@@ -184,7 +359,7 @@ class Job {
         );
 
         if (event_bus === null) {
-            proc.stdin.write(this.stdin);
+            proc.stdin.write(stdin);
             proc.stdin.end();
             proc.stdin.destroy();
         } else {
@@ -196,6 +371,35 @@ class Job {
                 proc.kill(signal);
             });
         }
+
+        // With a job output limit, bytes are counted after decoding, the same unit the job settles in.
+        const decoders = {
+            stdout: new StringDecoder('utf8'),
+            stderr: new StringDecoder('utf8'),
+        };
+        let job_output_exceeded = false;
+        const take_for_job = (stream, piece) => {
+            if (job_output_exceeded) return;
+            const bytes = Buffer.byteLength(piece);
+            if (output_bytes + bytes > output_limit) {
+                job_output_exceeded = true;
+                message = 'Output limit across runs exceeded';
+                status = 'OL';
+                try {
+                    process.kill(proc.pid, 'SIGABRT');
+                } catch (e) {
+                    this.logger.debug(
+                        `Got error while SIGABRTing process ${proc}:`,
+                        e
+                    );
+                }
+                return;
+            }
+            output_bytes += bytes;
+            if (stream === 'stdout') stdout += piece;
+            else stderr += piece;
+            output += piece;
+        };
 
         proc.stderr.on('data', async data => {
             if (event_bus !== null) {
@@ -216,6 +420,8 @@ class Job {
                         e
                     );
                 }
+            } else if (output_limit !== Infinity) {
+                take_for_job('stderr', decoders.stderr.write(data));
             } else {
                 stderr += data;
                 output += data;
@@ -241,6 +447,8 @@ class Job {
                         e
                     );
                 }
+            } else if (output_limit !== Infinity) {
+                take_for_job('stdout', decoders.stdout.write(data));
             } else {
                 stdout += data;
                 output += data;
@@ -260,6 +468,11 @@ class Job {
                 });
             });
         });
+
+        if (output_limit !== Infinity) {
+            take_for_job('stdout', decoders.stdout.end());
+            take_for_job('stderr', decoders.stderr.end());
+        }
 
         try {
             const metadata_str = (
@@ -374,7 +587,7 @@ class Job {
             );
             emit_event_bus_result('compile', compile);
             compile_errored = compile.code !== 0;
-            if (!compile_errored) {
+            if (!compile_errored && !this.stdins) {
                 const old_box_dir = box.dir;
                 box = await this.#create_isolate_box();
                 await fs.rename(
@@ -385,7 +598,14 @@ class Job {
         }
 
         let run;
-        if (!compile_errored) {
+        let runs = [];
+        if (!compile_errored && this.stdins) {
+            this.logger.debug('Running');
+            runs = await this.#run_stdins(box, [
+                code_files[0].name,
+                ...this.args,
+            ]);
+        } else if (!compile_errored) {
             this.logger.debug('Running');
             emit_event_bus_stage('run');
             run = await this.safe_call(
@@ -404,7 +624,7 @@ class Job {
 
         return {
             compile,
-            run,
+            ...(this.stdins ? { runs } : { run }),
             language: this.runtime.language,
             version: this.runtime.version.raw,
         };
@@ -417,30 +637,24 @@ class Job {
         if (job_queue.length > 0) {
             job_queue.shift()();
         }
-        await Promise.all(
-            this.#dirty_boxes.map(async box => {
-                cp.exec(
-                    `isolate --cleanup --cg -b${box.id}`,
-                    (error, stdout, stderr) => {
-                        if (error) {
-                            this.logger.error(
-                                `Failed to run isolate --cleanup: ${error.message} on box #${box.id}\nstdout: ${stdout}\nstderr: ${stderr}`
-                            );
-                        }
-                    }
-                );
-                try {
-                    await fs.rm(box.metadata_file_path);
-                } catch (e) {
-                    this.logger.error(
-                        `Failed to remove the metadata directory of box #${box.id}. Error: ${e.message}`
-                    );
-                }
-            })
-        );
+        await Promise.all(this.#dirty_boxes.map(box => this.#cleanup_box(box)));
+    }
+
+    async #cleanup_box(box) {
+        this.#dirty_boxes = this.#dirty_boxes.filter(b => b !== box);
+        try {
+            await fs.rm(box.metadata_file_path);
+        } catch (e) {
+            this.logger.error(
+                `Failed to remove the metadata directory of box #${box.id}. Error: ${e.message}`
+            );
+        }
+        await box_ids.release(box.id);
     }
 }
 
 module.exports = {
     Job,
+    box_ids,
+    clean_all_boxes: () => box_ids.clean_all(),
 };

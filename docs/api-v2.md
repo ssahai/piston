@@ -62,6 +62,7 @@ Runs the given code, using the given runtime and arguments, returning the result
 -   `files[].content`: Content of file to be written
 -   `files[].encoding` (_optional_): The encoding scheme used for the file content. One of `base64`, `hex` or `utf8`. Defaults to `utf8`.
 -   `stdin` (_optional_): Text to pass into stdin of the program. Defaults to blank string.
+-   `stdins` (_optional_): A non-empty array of stdin texts. Piston compiles once and runs the program once per entry, each run starting from the compiled files with its own run limits. Cannot be combined with `stdin`, and is not accepted over `/connect`. At most `PISTON_MAX_STDINS` entries and `PISTON_STDINS_MAX_SIZE` bytes combined; up to `PISTON_MAX_PARALLEL_RUNS` runs go at once; once the runs print `PISTON_RUNS_OUTPUT_MAX_SIZE` bytes, the remaining runs are skipped with status `OL`, and runs that would start after `PISTON_RUNS_WALL_BUDGET` are skipped with status `TO`.
 -   `args` (_optional_): Arguments to pass to the program. Defaults to none
 -   `run_timeout` (_optional_): The maximum allowed time in milliseconds for the compile stage to finish before bailing out. Must be a number, less than or equal to the configured maximum timeout.
 -   `compile_timeout` (_optional_): The maximum allowed time in milliseconds for the run stage to finish before bailing out. Must be a number, less than or equal to the configured maximum timeout. Defaults to maximum.
@@ -78,6 +79,7 @@ Runs the given code, using the given runtime and arguments, returning the result
 -   `run.output`: stdout and stderr combined in order of data from run stage process
 -   `run.code`: Exit code from run process, or null if signal is not null
 -   `run.signal`: Signal from run process, or null if code is not null
+-   `runs` (_only with `stdins`_): One run result per `stdins` entry, in the same order and shape as `run` but without `output`. Replaces `run`. Empty when the compile stage fails.
 -   `compile` (_optional_): Results from the compile stage, only provided if the runtime has a compile stage
 -   `compile.stdout`: stdout from compile stage process
 -   `compile.stderr`: stderr from compile stage process
