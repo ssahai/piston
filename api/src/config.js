@@ -145,6 +145,18 @@ const options = {
         parser: parse_int,
         validators: [x => x > 0 || `${x} must be positive`],
     },
+    max_parallel_runs: {
+        desc: 'Max number of runs of one job with stdins to run at once',
+        default: 4,
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
+    runs_wall_budget: {
+        desc: 'Wall time in milliseconds the runs of one job with stdins may take together; runs that would start later are skipped',
+        default: 30000, // 30 seconds
+        parser: parse_int,
+        validators: [x => x > 0 || `${x} must be positive`],
+    },
     limit_overrides: {
         desc: 'Per-language exceptions in JSON format for each of:\
         max_process_count, max_open_files, max_file_size, compile_memory_limit,\

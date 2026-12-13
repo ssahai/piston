@@ -27,18 +27,17 @@ const box_ids = create_box_ids({
 });
 setInterval(box_ids.retry_quarantined, 30000).unref();
 
-const skipped_run = {
+const unstarted_run = (status, message) => ({
     signal: null,
     stdout: '',
     stderr: '',
     code: null,
-    output: '',
     memory: null,
-    message: 'Output limit across runs exceeded',
-    status: 'OL',
+    message,
+    status,
     cpu_time: null,
     wall_time: null,
-};
+});
 
 const with_trailing_newline = stdin =>
     stdin.slice(-1) === '\n' ? stdin : stdin + '\n';
@@ -107,24 +106,83 @@ class Job {
         });
     }
 
-    // Every run but the last gets a copy of the post-compile submission, so no run sees another's writes.
-    async #prepare_run_box(box, is_last) {
-        if (!this.runtime.compiled && is_last) {
-            return box;
-        }
+    // Each run gets a fresh box with a copy of the compiled submission, so no run sees another's writes.
+    async #run_in_fresh_box(source_box, args, stdin, wall_time) {
         const run_box = await this.#create_isolate_box();
-        const from = path.join(box.dir, 'submission');
-        const to = path.join(run_box.dir, 'submission');
-        if (is_last) {
-            await fs.rename(from, to);
-        } else {
+        try {
             await new Promise((res, rej) =>
-                cp.execFile('cp', ['-a', from, to], error =>
-                    error ? rej(error) : res()
+                cp.execFile(
+                    'cp',
+                    [
+                        '-a',
+                        path.join(source_box.dir, 'submission'),
+                        path.join(run_box.dir, 'submission'),
+                    ],
+                    error => (error ? rej(error) : res())
                 )
             );
+            return await this.safe_call(
+                run_box,
+                'run',
+                args,
+                wall_time,
+                this.cpu_times.run,
+                this.memory_limits.run,
+                null,
+                stdin
+            );
+        } finally {
+            await this.#cleanup_box(run_box);
         }
-        return run_box;
+    }
+
+    // Runs up to max_parallel_runs at a time; a run that would start after the wall budget is spent is skipped.
+    async #run_stdins(source_box, args) {
+        const runs = new Array(this.stdins.length);
+        const deadline = Date.now() + config.runs_wall_budget;
+        let output_size = 0;
+        let next = 0;
+        let error = null;
+        const run_next = async () => {
+            while (error === null && next < this.stdins.length) {
+                const i = next++;
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) {
+                    runs[i] = unstarted_run(
+                        'TO',
+                        'Wall time budget for the job exceeded'
+                    );
+                    continue;
+                }
+                if (output_size >= config.runs_output_max_size) {
+                    runs[i] = unstarted_run(
+                        'OL',
+                        'Output limit across runs exceeded'
+                    );
+                    continue;
+                }
+                try {
+                    runs[i] = await this.#run_in_fresh_box(
+                        source_box,
+                        args,
+                        this.stdins[i],
+                        Math.min(this.timeouts.run, remaining)
+                    );
+                } catch (e) {
+                    error = error ?? e;
+                    return;
+                }
+                output_size += runs[i].stdout.length + runs[i].stderr.length;
+            }
+        };
+        await Promise.all(
+            Array.from(
+                { length: Math.min(config.max_parallel_runs, runs.length) },
+                run_next
+            )
+        );
+        if (error !== null) throw error;
+        return runs;
     }
 
     async prime() {
@@ -415,45 +473,44 @@ class Job {
             );
             emit_event_bus_result('compile', compile);
             compile_errored = compile.code !== 0;
+            if (!compile_errored && !this.stdins) {
+                const old_box_dir = box.dir;
+                box = await this.#create_isolate_box();
+                await fs.rename(
+                    path.join(old_box_dir, 'submission'),
+                    path.join(box.dir, 'submission')
+                );
+            }
         }
 
-        const runs = [];
-        if (!compile_errored) {
+        let run;
+        let runs = [];
+        if (!compile_errored && this.stdins) {
+            this.logger.debug('Running');
+            runs = await this.#run_stdins(box, [
+                code_files[0].name,
+                ...this.args,
+            ]);
+        } else if (!compile_errored) {
             this.logger.debug('Running');
             emit_event_bus_stage('run');
-            const stdins = this.stdins ?? [this.stdin];
-            let output_size = 0;
-            for (const [i, stdin] of stdins.entries()) {
-                if (output_size >= config.runs_output_max_size) {
-                    runs.push({ ...skipped_run });
-                    continue;
-                }
-                const is_last = i === stdins.length - 1;
-                const run_box = await this.#prepare_run_box(box, is_last);
-                const run = await this.safe_call(
-                    run_box,
-                    'run',
-                    [code_files[0].name, ...this.args],
-                    this.timeouts.run,
-                    this.cpu_times.run,
-                    this.memory_limits.run,
-                    event_bus,
-                    stdin
-                );
-                emit_event_bus_result('run', run);
-                runs.push(run);
-                output_size += run.stdout.length + run.stderr.length;
-                if (!is_last) {
-                    await this.#cleanup_box(run_box);
-                }
-            }
+            run = await this.safe_call(
+                box,
+                'run',
+                [code_files[0].name, ...this.args],
+                this.timeouts.run,
+                this.cpu_times.run,
+                this.memory_limits.run,
+                event_bus
+            );
+            emit_event_bus_result('run', run);
         }
 
         this.state = job_states.EXECUTED;
 
         return {
             compile,
-            ...(this.stdins ? { runs } : { run: runs[0] }),
+            ...(this.stdins ? { runs } : { run }),
             language: this.runtime.language,
             version: this.runtime.version.raw,
         };
@@ -484,4 +541,5 @@ class Job {
 
 module.exports = {
     Job,
+    box_ids,
 };

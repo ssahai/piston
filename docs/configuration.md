@@ -201,6 +201,24 @@ default: 5000000
 
 Maximum combined size in bytes of an execute request's `stdins`. Larger requests are rejected with a 400.
 
+## Max parallel runs
+
+```yaml
+key: PISTON_MAX_PARALLEL_RUNS
+default: 4
+```
+
+Maximum number of runs of one job with `stdins` that run at once. Each run still gets its own box, and `runs` keeps the order of `stdins`.
+
+## Runs wall budget
+
+```yaml
+key: PISTON_RUNS_WALL_BUDGET
+default: 30000
+```
+
+Wall time in milliseconds that the runs of one job with `stdins` may take together, counted from the end of the compile. A run that starts late gets only the rest of the budget as its wall limit. Runs that would start after the budget is spent are skipped and returned with status `TO`.
+
 ## Runs output max size
 
 ```yaml
